@@ -397,41 +397,184 @@ async def lifespan(app: FastAPI):
             # The AsyncExitStack will handle the graceful shutdown of all servers
             # when the 'with' block is exited.
     else:
-        # This is a sub-app's lifespan
+        # This is a sub-app's lifespan with reconnection capability
         app.state.is_connected = False
-        try:
+        app.state.session = None
+        app.state.reconnection_lock = asyncio.Lock()
+        
+        async def create_connection():
+            """Create a fresh connection context manager"""
             if server_type == "stdio":
                 server_params = StdioServerParameters(
                     command=command,
                     args=args,
                     env={**os.environ, **env},
                 )
-                client_context = stdio_client(server_params)
+                return stdio_client(server_params)
             elif server_type == "sse":
                 headers = getattr(app.state, "headers", None)
-                client_context = sse_client(
+                return sse_client(
                     url=args[0],
                     sse_read_timeout=connection_timeout or 900,
                     headers=headers,
                 )
             elif server_type == "streamable-http":
                 headers = getattr(app.state, "headers", None)
-                client_context = streamablehttp_client(url=args[0], headers=headers)
+                return streamablehttp_client(url=args[0], headers=headers)
             else:
                 raise ValueError(f"Unsupported server type: {server_type}")
-
-            async with client_context as (reader, writer, *_):
-                async with ClientSession(reader, writer) as session:
+        
+        async def establish_session():
+            """Establish session and create endpoints"""
+            client_context = await create_connection()
+            app.state.client_context_manager = client_context
+            
+            # Enter the context and keep it alive
+            connection_tuple = await client_context.__aenter__()
+            reader, writer = connection_tuple[0], connection_tuple[1]
+            
+            session_context = ClientSession(reader, writer)
+            app.state.session_context_manager = session_context
+            
+            # Enter session context and keep it alive
+            session = await session_context.__aenter__()
+            await session.initialize()
+            
+            app.state.session = session
+            app.state.is_connected = True
+            
+            # Only create endpoints if they don't exist yet
+            if not hasattr(app.state, 'endpoints_created'):
+                await create_dynamic_endpoints(app, api_dependency=api_dependency)
+                app.state.endpoints_created = True
+            
+            logger.info(f"Session established for '{app.title}'")
+            return session
+        
+        # Store connection factory and establish_session in app state for tool handlers to use
+        app.state.create_connection = create_connection
+        app.state.establish_session = establish_session
+        
+        async def reconnect_session():
+            """Attempt to reconnect and update the stored session"""
+            async with app.state.reconnection_lock:
+                try:
+                    logger.info(f"Reconnecting session for '{app.title}'...")
+                    
+                    # Clean up old contexts first
+                    if hasattr(app.state, 'session_context_manager'):
+                        try:
+                            logger.debug(f"Cleaning up old session context for '{app.title}'")
+                            await app.state.session_context_manager.__aexit__(None, None, None)
+                        except Exception as e:
+                            logger.debug(f"Error cleaning session context: {e}")
+                    
+                    if hasattr(app.state, 'client_context_manager'):
+                        try:
+                            logger.debug(f"Cleaning up old client context for '{app.title}'")
+                            await app.state.client_context_manager.__aexit__(None, None, None)
+                        except Exception as e:
+                            logger.debug(f"Error cleaning client context: {e}")
+                    
+                    # Simple reconnection without side effects - just recreate the session
+                    logger.debug(f"Creating new connection for '{app.title}'")
+                    client_context = await create_connection()
+                    app.state.client_context_manager = client_context
+                    
+                    # Enter the context and keep it alive
+                    logger.debug(f"Entering client context for '{app.title}'")
+                    connection_tuple = await client_context.__aenter__()
+                    reader, writer = connection_tuple[0], connection_tuple[1]
+                    
+                    logger.debug(f"Creating session context for '{app.title}'")
+                    session_context = ClientSession(reader, writer)
+                    app.state.session_context_manager = session_context
+                    
+                    # Enter session context and keep it alive
+                    logger.debug(f"Entering session context for '{app.title}'")
+                    session = await session_context.__aenter__()
+                    
+                    logger.debug(f"Initializing session for '{app.title}'")
+                    await session.initialize()
+                    
                     app.state.session = session
-                    await create_dynamic_endpoints(app, api_dependency=api_dependency)
                     app.state.is_connected = True
-                    yield
+                    logger.info(f"Successfully reconnected session for '{app.title}'")
+                    
+                except Exception as e:
+                    logger.error(f"Failed to reconnect '{app.title}': {e}", exc_info=True)
+                    app.state.is_connected = False
+                    app.state.session = None
+                    await asyncio.sleep(5)  # Wait before next attempt
+        
+        async def session_monitor():
+            """Monitor session health and reconnect when needed"""
+            while True:
+                try:
+                    # Ping the session periodically to check if it's still alive
+                    await asyncio.sleep(30)  # Check every 30 seconds
+                    if app.state.is_connected and app.state.session:
+                        try:
+                            # Try a lightweight operation to check session health
+                            await app.state.session.list_tools()
+                            logger.debug(f"Session health check passed for '{app.title}'")
+                        except Exception as e:
+                            logger.warning(f"Session health check failed for '{app.title}': {e}")
+                            # Attempt to reconnect
+                            await reconnect_session()
+                    elif not app.state.is_connected:
+                        # Try to reconnect if not connected
+                        logger.info(f"Attempting to reconnect '{app.title}'...")
+                        await reconnect_session()
+                except asyncio.CancelledError:
+                    logger.debug(f"Session monitor cancelled for '{app.title}'")
+                    break
+                except Exception as e:
+                    logger.error(f"Unexpected error in session monitor for '{app.title}': {e}")
+                    await asyncio.sleep(10)  # Wait before retrying
+        
+        try:
+            session = await establish_session()
+            monitor_task = asyncio.create_task(session_monitor())
+            
+            try:
+                yield
+            finally:
+                monitor_task.cancel()
+                try:
+                    await monitor_task
+                except asyncio.CancelledError:
+                    pass
+                
+                # Clean up session and connection contexts
+                if hasattr(app.state, 'session_context_manager'):
+                    try:
+                        await app.state.session_context_manager.__aexit__(None, None, None)
+                    except Exception as e:
+                        logger.debug(f"Error closing session context: {e}")
+                
+                if hasattr(app.state, 'client_context_manager'):
+                    try:
+                        await app.state.client_context_manager.__aexit__(None, None, None)
+                    except Exception as e:
+                        logger.debug(f"Error closing client context: {e}")
+                        
         except Exception as e:
-            # Log the full exception with traceback for debugging
             logger.error(f"Failed to connect to MCP server '{app.title}': {type(e).__name__}: {e}", exc_info=True)
             app.state.is_connected = False
-            # Re-raise the exception so it propagates to the main app's lifespan
-            raise
+            # Don't re-raise - allow the app to start even if initial connection fails
+            
+            # Start monitor task anyway to attempt reconnection
+            monitor_task = asyncio.create_task(session_monitor())
+            
+            try:
+                yield
+            finally:
+                monitor_task.cancel()
+                try:
+                    await monitor_task
+                except asyncio.CancelledError:
+                    pass
 
 
 async def run(
@@ -538,7 +681,7 @@ async def run(
             f"Configuring for a single SSE MCP Server with URL {server_command[0]}"
         )
         main_app.state.server_type = "sse"
-        main_app.state.args = server_command[0]  # Expects URL as the first element
+        main_app.state.args = [server_command[0]]  # Store as list for consistency
         main_app.state.api_dependency = api_dependency
         main_app.state.headers = headers
     elif server_type == "streamable-http":
@@ -546,7 +689,7 @@ async def run(
             f"Configuring for a single StreamableHTTP MCP Server with URL {server_command[0]}"
         )
         main_app.state.server_type = "streamable-http"
-        main_app.state.args = server_command[0]  # Expects URL as the first element
+        main_app.state.args = [server_command[0]]  # Store as list for consistency
         main_app.state.api_dependency = api_dependency
         main_app.state.headers = headers
     elif server_command:  # This handles stdio
@@ -676,3 +819,70 @@ async def run(
         if config_watcher:
             config_watcher.stop()
         logger.info("Server shutdown complete")
+
+
+# Create default app instance for uvicorn
+def create_default_app():
+    """Create default FastAPI app with config from config.json"""
+    import os
+    import json
+    from pathlib import Path
+    
+    # Find config file
+    config_path = Path(__file__).parent.parent.parent / "config.json"
+    if not config_path.exists():
+        config_path = Path("config.json")
+    
+    config_data = {}
+    if config_path.exists():
+        with open(config_path, 'r') as f:
+            config_data = json.load(f)
+    
+    # Extract first server config for default app
+    mcp_servers = config_data.get("mcpServers", {})
+    if not mcp_servers:
+        # Create empty app if no servers configured
+        default_app = FastAPI(
+            title="MCP OpenAPI Proxy",
+            description="No MCP servers configured",
+            version="1.0",
+        )
+        return default_app
+    
+    server_name = list(mcp_servers.keys())[0]
+    server_config = list(mcp_servers.values())[0]
+    
+    # Create FastAPI app with lifespan for single server
+    default_app = FastAPI(
+        title=f"MCP OpenAPI Proxy - {server_name}",
+        description="Automatically generated API from MCP Tool Schemas",
+        version="1.0",
+        lifespan=lifespan,
+    )
+    
+    # Set up server configuration in app state (required by lifespan)
+    server_type = server_config.get("type", "stdio")
+    if server_type == "sse":
+        default_app.state.server_type = "sse"
+        default_app.state.command = None
+        default_app.state.args = [server_config.get("url")]
+    elif server_type == "stdio":
+        default_app.state.server_type = "stdio"
+        default_app.state.command = server_config.get("command")
+        default_app.state.args = server_config.get("args", [])
+    else:
+        default_app.state.server_type = server_type
+        default_app.state.command = server_config.get("command")
+        default_app.state.args = server_config.get("args", [])
+    
+    default_app.state.env = server_config.get("env", {})
+    default_app.state.connection_timeout = server_config.get("connection_timeout", 10)
+    default_app.state.path_prefix = "/"
+    default_app.state.api_dependency = None
+    default_app.state.headers = server_config.get("headers", None)
+    default_app.title = server_name  # Important: set title to server name for lifespan
+    
+    return default_app
+
+# Export the app for uvicorn
+app = create_default_app()

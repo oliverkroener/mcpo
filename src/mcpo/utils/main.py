@@ -42,6 +42,26 @@ def normalize_server_type(server_type: str) -> str:
     return server_type
 
 
+async def call_tool_with_session(endpoint_name: str, arguments: dict, app_state):
+    """Call tool using the managed session with simple fallback"""
+    
+    # First try the stored session if it exists and app is marked as connected
+    if app_state and getattr(app_state, 'is_connected', False) and getattr(app_state, 'session', None):
+        try:
+            logger.debug(f"Calling {endpoint_name} with managed session")
+            result = await app_state.session.call_tool(endpoint_name, arguments=arguments)
+            logger.debug(f"Tool call {endpoint_name} successful with managed session")
+            return result
+        except Exception as e:
+            logger.warning(f"Managed session failed for {endpoint_name}: {type(e).__name__}: {e}")
+            # The session monitor will detect this and reconnect
+            # For immediate fallback, try a fresh connection
+    
+    # Fallback to fresh connection if session is not available or failed
+    logger.debug(f"Using fresh connection fallback for {endpoint_name}")
+    return await call_tool_with_fresh_connection(endpoint_name, arguments, app_state)
+
+
 async def call_tool_with_fresh_connection(endpoint_name: str, arguments: dict, app_state):
     """Always create a fresh connection and session for each tool call"""
     logger.debug(f"Creating fresh connection for tool call: {endpoint_name}")
@@ -367,11 +387,11 @@ def get_tool_handler(
             async def tool(form_data):
                 args = form_data.model_dump(exclude_none=True, by_alias=True)
                 logger.info(f"Calling endpoint: {endpoint_name}, with args: {args}")
-                logger.debug(f"Using fresh connection for parameterized tool")
+                logger.debug(f"Using session-aware tool calling for parameterized tool")
                 
                 try:
-                    # Always use fresh connection for every call
-                    result = await call_tool_with_fresh_connection(endpoint_name, args, app_state)
+                    # Use session-aware tool calling
+                    result = await call_tool_with_session(endpoint_name, args, app_state)
                     logger.debug(f"Tool call result: isError={result.isError}")
 
                     if result.isError:
@@ -428,11 +448,11 @@ def get_tool_handler(
         ):  # Parameterless endpoint
             async def tool():  # No parameters
                 logger.info(f"Calling endpoint: {endpoint_name}, with no args")
-                logger.debug(f"Using fresh connection for no-args tool")
+                logger.debug(f"Using session-aware tool calling for no-args tool")
                 
                 try:
-                    # Always use fresh connection for every call
-                    result = await call_tool_with_fresh_connection(endpoint_name, {}, app_state)
+                    # Use session-aware tool calling
+                    result = await call_tool_with_session(endpoint_name, {}, app_state)
                     logger.debug(f"Tool call result: isError={result.isError}")
 
                     if result.isError:
