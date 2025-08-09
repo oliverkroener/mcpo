@@ -202,7 +202,6 @@ async def reload_config_handler(main_app: FastAPI, new_config_data: Dict[str, An
         connection_timeout = getattr(main_app.state, 'connection_timeout', None)
         lifespan = getattr(main_app.state, 'lifespan', None)
         path_prefix = getattr(main_app.state, 'path_prefix', "/")
-
         # Remove servers that are no longer in config
         if servers_to_remove:
             logger.info(f"Removing servers: {list(servers_to_remove)}")
@@ -399,6 +398,7 @@ async def lifespan(app: FastAPI):
     else:
         # This is a sub-app's lifespan
         app.state.is_connected = False
+        
         try:
             if server_type == "stdio":
                 server_params = StdioServerParameters(

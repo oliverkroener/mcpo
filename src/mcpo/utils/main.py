@@ -42,6 +42,22 @@ def normalize_server_type(server_type: str) -> str:
     return server_type
 
 
+async def call_tool_with_session(endpoint_name: str, arguments: dict, app_state):
+    """Use session if available, otherwise fall back to fresh connection"""
+    
+    if hasattr(app_state, 'session') and app_state.session and getattr(app_state, 'is_connected', False):
+        try:
+            logger.debug(f"Using session for tool call: {endpoint_name}")
+            result = await app_state.session.call_tool(endpoint_name, arguments)
+            return result
+        except Exception as e:
+            logger.warning(f"Session failed for {endpoint_name}: {e}")
+            # Fall through to fresh connection
+    
+    # Use fresh connection as fallback
+    return await call_tool_with_fresh_connection(endpoint_name, arguments, app_state)
+
+
 async def call_tool_with_fresh_connection(endpoint_name: str, arguments: dict, app_state):
     """Always create a fresh connection and session for each tool call"""
     logger.debug(f"Creating fresh connection for tool call: {endpoint_name}")
@@ -370,8 +386,8 @@ def get_tool_handler(
                 logger.debug(f"Using fresh connection for parameterized tool")
                 
                 try:
-                    # Always use fresh connection for every call
-                    result = await call_tool_with_fresh_connection(endpoint_name, args, app_state)
+                    # Use managed session if available, otherwise fresh connection
+                    result = await call_tool_with_session(endpoint_name, args, app_state)
                     logger.debug(f"Tool call result: isError={result.isError}")
 
                     if result.isError:
@@ -431,8 +447,8 @@ def get_tool_handler(
                 logger.debug(f"Using fresh connection for no-args tool")
                 
                 try:
-                    # Always use fresh connection for every call
-                    result = await call_tool_with_fresh_connection(endpoint_name, {}, app_state)
+                    # Use managed session if available, otherwise fresh connection
+                    result = await call_tool_with_session(endpoint_name, {}, app_state)
                     logger.debug(f"Tool call result: isError={result.isError}")
 
                     if result.isError:
