@@ -299,6 +299,7 @@ async def create_dynamic_endpoints(app: FastAPI, api_dependency=None):
             endpoint_name,
             form_model_fields,
             response_model_fields,
+            app.state,
         )
 
         app.post(
@@ -464,9 +465,12 @@ async def run(
     ssl_keyfile = kwargs.get("ssl_keyfile")
     path_prefix = kwargs.get("path_prefix") or "/"
 
-    # Configure basic logging
+    # Configure basic logging with environment variable support
+    log_level = os.getenv("LOGGING_LEVEL", "INFO").upper()
+    numeric_level = getattr(logging, log_level, logging.INFO)
     logging.basicConfig(
-        level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s"
+        level=numeric_level, 
+        format="%(asctime)s - %(name)s - %(levelname)s - %(message)s"
     )
 
     # Suppress HTTP request logs
@@ -648,6 +652,7 @@ async def run(
 
         # Graceful shutdown if server didn't fail with SystemExit
         logger.info("Initiating server shutdown...")
+        
         server.should_exit = True
 
         # Cancel all tracked tasks

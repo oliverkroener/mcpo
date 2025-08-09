@@ -1,10 +1,15 @@
 import json
 import traceback
+import asyncio
+import os
 from typing import Any, Dict, ForwardRef, List, Optional, Type, Union
 import logging
 from fastapi import HTTPException
 
-from mcp import ClientSession, types
+from mcp import ClientSession, StdioServerParameters, types
+from mcp.client.sse import sse_client
+from mcp.client.stdio import stdio_client
+from mcp.client.streamable_http import streamablehttp_client
 from mcp.types import (
     CallToolResult,
     PARSE_ERROR,
@@ -29,11 +34,87 @@ MCP_ERROR_TO_HTTP_STATUS = {
 
 logger = logging.getLogger(__name__)
 
+
 def normalize_server_type(server_type: str) -> str:
     """Normalize server_type to a standard value."""
     if server_type in ["streamable_http", "streamablehttp", "streamable-http"]:
         return "streamable-http"
     return server_type
+
+
+async def call_tool_with_fresh_connection(endpoint_name: str, arguments: dict, app_state):
+    """Always create a fresh connection and session for each tool call"""
+    logger.debug(f"Creating fresh connection for tool call: {endpoint_name}")
+    
+    server_type = normalize_server_type(getattr(app_state, "server_type", "stdio"))
+    command = getattr(app_state, "command", None)
+    args = getattr(app_state, "args", [])
+    args = args if isinstance(args, list) else [args]
+    env = getattr(app_state, "env", {})
+    connection_timeout = getattr(app_state, "connection_timeout", 10)
+    
+    # Handle None connection_timeout
+    if connection_timeout is None:
+        connection_timeout = 10
+    tool_call_timeout = max(connection_timeout * 3, 60)  # At least 60 seconds
+    
+    # Create new connection based on server type
+    if server_type == "stdio":
+        server_params = StdioServerParameters(
+            command=command,
+            args=args,
+            env={**os.environ, **env},
+        )
+        client_context = stdio_client(server_params)
+    elif server_type == "sse":
+        headers = getattr(app_state, "headers", None)
+        client_context = sse_client(
+            url=args[0],
+            sse_read_timeout=connection_timeout or 900,
+            headers=headers,
+        )
+    elif server_type == "streamable-http":
+        headers = getattr(app_state, "headers", None)
+        client_context = streamablehttp_client(url=args[0], headers=headers)
+    else:
+        raise ValueError(f"Unsupported server type: {server_type}")
+    
+    # Use the connection context and ensure proper cleanup
+    session = None
+    try:
+        logger.debug(f"Establishing connection for {endpoint_name}")
+        # Enter the context and create session
+        async with client_context as (reader, writer, *_):
+            async with ClientSession(reader, writer) as session:
+                result = await session.initialize()
+                logger.debug(f"Fresh session initialized for {endpoint_name}")
+                logger.debug(f"Making tool call {endpoint_name} with timeout: {tool_call_timeout}s")
+                result = await session.call_tool(endpoint_name, arguments=arguments)
+        
+                logger.debug(f"Tool call {endpoint_name} completed successfully")
+                return result
+        
+    except asyncio.TimeoutError:
+        logger.error(f"Tool call {endpoint_name} timed out after {tool_call_timeout}s")
+        raise
+    except Exception as e:
+        logger.error(f"Tool call {endpoint_name} failed: {type(e).__name__}: {e}")
+        raise
+    finally:
+        # Always clean up the session and context
+        if session:
+            try:
+                setattr(session, "_closed", True)
+                logger.debug(f"Session marked as closed for {endpoint_name}")
+            except Exception as e:
+                logger.debug(f"Error marking session as closed: {e}")
+        
+        # Clean up the context
+        try:
+            await client_context.__aexit__(None, None, None)
+            logger.debug(f"Connection context cleaned up for {endpoint_name}")
+        except Exception as cleanup_error:
+            logger.debug(f"Error during context cleanup for {endpoint_name}: {cleanup_error}")
 
 def process_tool_response(result: CallToolResult) -> list:
     """Universal response processor for all tool endpoints"""
@@ -266,10 +347,11 @@ def get_model_fields(form_model_name, properties, required_fields, schema_defs=N
 
 
 def get_tool_handler(
-    session,
+    session,  # Kept for compatibility but not used
     endpoint_name,
     form_model_fields,
     response_model_fields=None,
+    app_state=None,
 ):
     if form_model_fields:
         FormModel = create_model(f"{endpoint_name}_form_model", **form_model_fields)
@@ -280,13 +362,17 @@ def get_tool_handler(
         )
 
         def make_endpoint_func(
-            endpoint_name: str, FormModel, session: ClientSession
+            endpoint_name: str, FormModel, session: ClientSession, app_state=None
         ):  # Parameterized endpoint
-            async def tool(form_data: FormModel) -> Union[ResponseModel, Any]:
+            async def tool(form_data):
                 args = form_data.model_dump(exclude_none=True, by_alias=True)
                 logger.info(f"Calling endpoint: {endpoint_name}, with args: {args}")
+                logger.debug(f"Using fresh connection for parameterized tool")
+                
                 try:
-                    result = await session.call_tool(endpoint_name, arguments=args)
+                    # Always use fresh connection for every call
+                    result = await call_tool_with_fresh_connection(endpoint_name, args, app_state)
+                    logger.debug(f"Tool call result: isError={result.isError}")
 
                     if result.isError:
                         error_message = "Unknown tool execution error"
@@ -294,6 +380,7 @@ def get_tool_handler(
                         if result.content:
                             if isinstance(result.content[0], types.TextContent):
                                 error_message = result.content[0].text
+                        logger.error(f"Tool execution error: {error_message}")
                         detail = {"message": error_message}
                         if error_data is not None:
                             detail["data"] = error_data
@@ -306,6 +393,7 @@ def get_tool_handler(
                     final_response = (
                         response_data[0] if len(response_data) == 1 else response_data
                     )
+                    logger.debug(f"Tool call successful, response: {type(final_response)}")
                     return final_response
 
                 except McpError as e:
@@ -332,24 +420,27 @@ def get_tool_handler(
 
             return tool
 
-        tool_handler = make_endpoint_func(endpoint_name, FormModel, session)
+        tool_handler = make_endpoint_func(endpoint_name, FormModel, session, app_state)
     else:
 
         def make_endpoint_func_no_args(
-            endpoint_name: str, session: ClientSession
+            endpoint_name: str, session: ClientSession, app_state=None
         ):  # Parameterless endpoint
             async def tool():  # No parameters
                 logger.info(f"Calling endpoint: {endpoint_name}, with no args")
+                logger.debug(f"Using fresh connection for no-args tool")
+                
                 try:
-                    result = await session.call_tool(
-                        endpoint_name, arguments={}
-                    )  # Empty dict
+                    # Always use fresh connection for every call
+                    result = await call_tool_with_fresh_connection(endpoint_name, {}, app_state)
+                    logger.debug(f"Tool call result: isError={result.isError}")
 
                     if result.isError:
                         error_message = "Unknown tool execution error"
                         if result.content:
                             if isinstance(result.content[0], types.TextContent):
                                 error_message = result.content[0].text
+                        logger.error(f"Tool execution error: {error_message}")
                         detail = {"message": error_message}
                         raise HTTPException(
                             status_code=500,
@@ -360,6 +451,7 @@ def get_tool_handler(
                     final_response = (
                         response_data[0] if len(response_data) == 1 else response_data
                     )
+                    logger.debug(f"Tool call successful, response: {type(final_response)}")
                     return final_response
 
                 except McpError as e:
@@ -387,6 +479,6 @@ def get_tool_handler(
 
             return tool
 
-        tool_handler = make_endpoint_func_no_args(endpoint_name, session)
+        tool_handler = make_endpoint_func_no_args(endpoint_name, session, app_state)
 
     return tool_handler
