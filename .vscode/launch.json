@@ -1,0 +1,42 @@
+{
+    "version": "0.2.0",
+    "configurations": [
+        {
+            "name": "MCPO Debug: Config File",
+            "type": "debugpy",
+            "request": "launch",
+            "program": "${workspaceFolder}/src/mcpo/__init__.py",
+            "console": "integratedTerminal",
+            "args": [
+                "--port", "3003",
+                "--config", "config.json"
+            ],
+            "cwd": "${workspaceFolder}",
+            "justMyCode": false,
+            "env": {
+                "PYTHONUNBUFFERED": "1",
+                "LOGGING_LEVEL": "DEBUG",
+                "PYTHONPATH": "${workspaceFolder}/src"
+            }
+        },
+        {
+            "name": "MCPO Debug: Direct Command",
+            "type": "debugpy", 
+            "request": "launch",
+            "program": "${workspaceFolder}/src/mcpo/__init__.py",
+            "console": "integratedTerminal",
+            "args": [
+                "--port", "3003",
+                "--",
+                "uvx", "mcp-server-git", "--repository", "."
+            ],
+            "cwd": "${workspaceFolder}",
+            "justMyCode": false,
+            "env": {
+                "PYTHONUNBUFFERED": "1",
+                "LOGGING_LEVEL": "DEBUG",
+                "PYTHONPATH": "${workspaceFolder}/src"
+            }
+        }
+    ]
+}
